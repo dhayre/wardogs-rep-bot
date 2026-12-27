@@ -1,4 +1,4 @@
-"""SQLite storage: reports, playtime, Steam cache, alert history."""
+"""SQLite storage: reports, names, sessions, lookup cache."""
 import json
 import sqlite3
 import time
@@ -12,8 +12,6 @@ class Store:
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, target TEXT, reporter TEXT,
             reason TEXT, created REAL, status TEXT DEFAULT 'pending', reviewer TEXT);
-        CREATE TABLE IF NOT EXISTS playtime(steam_id TEXT, day INTEGER, seconds REAL,
-            PRIMARY KEY(steam_id, day));
         CREATE TABLE IF NOT EXISTS names(steam_id TEXT, kind TEXT, name TEXT,
             first_seen REAL, last_seen REAL, PRIMARY KEY(steam_id, kind, name));
         CREATE TABLE IF NOT EXISTS sessions(steam_id TEXT, server_id TEXT,
@@ -21,6 +19,8 @@ class Store:
         CREATE INDEX IF NOT EXISTS sessions_player ON sessions(steam_id, ended);
         CREATE TABLE IF NOT EXISTS cache(key TEXT PRIMARY KEY, value TEXT, expires REAL);
         """)
+        with self.db:
+            self.db.execute("DELETE FROM cache WHERE expires<=?", (time.time(),))
 
     def add_report(self, target, reporter, reason):
         """None if this reporter already has one pending on this player."""
@@ -47,19 +47,6 @@ class Store:
                                "status='confirmed' GROUP BY reporter", (target,)).fetchall()
         return tuple((time.time() - r[0]) / DAY for r in rows)
 
-    def add_playtime(self, steam_ids, seconds):
-        day = int(time.time() // DAY)
-        with self.db:
-            self.db.executemany(
-                "INSERT INTO playtime VALUES(?,?,?) ON CONFLICT(steam_id,day) "
-                "DO UPDATE SET seconds=seconds+excluded.seconds",
-                [(i, day, seconds) for i in steam_ids])
-
-    def hours(self, steam_id, days=30):
-        row = self.db.execute("SELECT SUM(seconds) FROM playtime WHERE steam_id=? AND day>=?",
-                              (steam_id, int(time.time() // DAY) - days)).fetchone()
-        return (row[0] or 0) / 3600
-
     def get(self, key):
         row = self.db.execute("SELECT value FROM cache WHERE key=? AND expires>?",
                               (key, time.time())).fetchone()
@@ -70,32 +57,52 @@ class Store:
             self.db.execute("REPLACE INTO cache VALUES(?,?,?)",
                             (key, json.dumps(value), time.time() + ttl))
 
-    def _name(self, steam_id, kind, name, now):
+    def _name(self, steam_id, kind, name, first, last):
+        """Keeps the earliest first and latest last sighting; None means the date isn't known."""
         if name:
             self.db.execute(
-                "INSERT INTO names VALUES(?,?,?,?,?) ON CONFLICT(steam_id,kind,name) "
-                "DO UPDATE SET last_seen=excluded.last_seen", (steam_id, kind, name, now, now))
+                "INSERT INTO names VALUES(?,?,?,?,?) ON CONFLICT(steam_id,kind,name) DO UPDATE SET "
+                "first_seen=MIN(COALESCE(first_seen,excluded.first_seen),"
+                "               COALESCE(excluded.first_seen,first_seen)), "
+                "last_seen=MAX(COALESCE(last_seen,excluded.last_seen),"
+                "              COALESCE(excluded.last_seen,last_seen))",
+                (steam_id, kind, name, first, last))
 
     def record_online(self, online, now=None, gap=300):
-        """Saves in-game names and sessions. A gap over `gap` seconds starts a new session."""
+        """Saves in-game names and sessions. Returns who started a new session (just joined):
+        not seen on that server for more than `gap` seconds."""
         now = now or time.time()
+        joined = set()
         with self.db:
             for steam_id, (name, server_id, hidden) in online.items():
-                self._name(steam_id, "ingame", name, now)
-                self._name(steam_id, "anonymous", hidden, now)
+                self._name(steam_id, "ingame", name, now, now)
+                self._name(steam_id, "anonymous", hidden, now, now)
                 changed = self.db.execute(
                     "UPDATE sessions SET ended=? WHERE steam_id=? AND server_id=? AND ended>=?",
                     (now, steam_id, server_id, now - gap)).rowcount
                 if not changed:
                     self.db.execute("INSERT INTO sessions VALUES(?,?,?,?)",
                                     (steam_id, server_id, now, now))
+                    joined.add(steam_id)
+        return joined
+
+    def import_names(self, steam_id, seen):
+        """Saves the names found in Warcon's history of a player."""
+        with self.db:
+            for s in seen["sessions"]:
+                self._name(steam_id, "ingame", s["name"], s["start"], s["last"])
+                self._name(steam_id, "anonymous", s["hidden"], s["start"], s["last"])
+            for name in seen["names"]:
+                self._name(steam_id, "ingame", name, None, None)
+            for name, first, last in seen["hidden"]:
+                self._name(steam_id, "anonymous", name, first, last)
 
     def record_profiles(self, profiles, now=None):
         now = now or time.time()
         with self.db:
             for steam_id, (persona, vanity) in profiles.items():
-                self._name(steam_id, "steam", persona, now)
-                self._name(steam_id, "custom_url", vanity, now)
+                self._name(steam_id, "steam", persona, now, now)
+                self._name(steam_id, "custom_url", vanity, now, now)
 
     def find(self, text):
         """SteamIDs matching an exact ID or part of any recorded name (10 at most)."""
@@ -106,9 +113,10 @@ class Store:
         return [r[0] for r in rows]
 
     def history(self, steam_id):
+        """(names, newest first; (sessions, first, last, seconds) as seen by this bot)."""
         names = self.db.execute(
             "SELECT kind,name,first_seen,last_seen FROM names WHERE steam_id=? "
-            "ORDER BY last_seen DESC", (steam_id,)).fetchall()
+            "ORDER BY last_seen DESC, rowid", (steam_id,)).fetchall()
         sessions = self.db.execute(
             "SELECT COUNT(*), MIN(started), MAX(ended), SUM(ended-started) "
             "FROM sessions WHERE steam_id=?", (steam_id,)).fetchone()

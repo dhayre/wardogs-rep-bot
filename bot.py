@@ -10,9 +10,12 @@ import discord
 from discord import app_commands
 from discord.ext import tasks
 
-from core import evaluate, record
+from core import describe, evaluate, lookup, record, refresh_profiles, search, should_card
+from scoring import flags
 from sources import LookupFailed, Steam, Warcon
 from store import Store
+
+VERSION = "3"
 
 env_file = Path(__file__).with_name(".env")
 if env_file.exists():
@@ -25,7 +28,10 @@ GUILD = discord.Object(id=int(os.environ["DISCORD_GUILD_ID"]))
 CHANNEL = int(os.environ["ALERT_CHANNEL_ID"])
 STAFF_ROLE = int(os.environ["STAFF_ROLE_ID"])
 THRESHOLD = int(os.getenv("ALERT_BELOW", "60"))
-POLL = 30
+REPEAT = int(os.getenv("REPEAT_MINUTES", "60")) * 60    # before a rejoin gets the same card again
+POLL = 15           # seconds between looks at who is on
+RECHECK = 600       # seconds between checks of a player who stays on
+DAY = 86400
 
 store = Store(str(Path(__file__).with_name("rep.db")))
 steam = Steam(os.environ["STEAM_API_KEY"])
@@ -41,17 +47,83 @@ def is_staff(i: discord.Interaction):
     return any(r.id == STAFF_ROLE for r in getattr(i.user, "roles", []))
 
 
-def embed(steam_id, name, result):
-    value, reasons, unknown = result
-    e = discord.Embed(
-        title=f"Reputation {value}/100",
-        description=f"{discord.utils.escape_markdown(name)}\n"
-                    f"[{steam_id}](https://steamcommunity.com/profiles/{steam_id})",
-        colour=discord.Colour.red() if value < THRESHOLD else discord.Colour.green())
-    e.add_field(name="Deductions", value="\n".join(reasons) or "None", inline=False)
-    if unknown:
-        e.add_field(name="Not checked", value=", ".join(unknown), inline=False)
+def esc(text):
+    return discord.utils.escape_markdown(text)
+
+
+def links(steam_id, server_id=None):
+    return (f"[{steam_id}](https://steamcommunity.com/profiles/{steam_id}) · "
+            f"[Warcon record]({warcon.player_url(steam_id, server_id)})")
+
+
+def last_server(seen):
+    return seen["sessions"][0]["server"] if seen and seen["sessions"] else None
+
+
+def player_embed(steam_id, online, result, why, title=None):
+    """With a `title` it is an alert card; without one, the answer to /rep."""
+    name, persona, others = describe(steam_id, store, online)
+    live, seen = online.get(steam_id), result.seen
+    lines = [f"**{esc(name)}**" if name else "Never seen on your servers"]
+    if live and live[2]:
+        lines.append(f"In anonymous mode, others see: {esc(live[2])}")
+    lines.append(links(steam_id, live[1] if live else last_server(seen)))
+    e = discord.Embed(title=title or f"Reputation {result.value}/100",
+                      description="\n".join(lines),
+                      colour=discord.Colour.red() if why else discord.Colour.green())
+
+    def field(label, value, inline=False):
+        if value:
+            e.add_field(name=label, value=value[:1024], inline=inline)
+
+    field("Why flagged", "\n".join(why.values()))
+    field(f"Reputation {result.value}/100" if title else "Deductions",
+          "\n".join(result.reasons) or "No deductions")
+    if live:
+        field("Server", esc(warcon.server_names.get(live[1], live[1])), True)
+    elif seen and seen["last"]:
+        field("Last seen", f"<t:{int(seen['last'])}:R>", True)
+    field("Steam name", esc(persona or ""), True)
+    field("Also known as", ", ".join(esc(n) for n in others[:5]), True)
+    if seen and seen["count"]:
+        field("On your servers", f"{seen['count']} session(s), {seen['hours']:.1f} h, "
+                                 f"first seen <t:{int(seen['first'])}:d>", True)
+    field("Not checked", ", ".join(result.unknown))
     e.set_footer(text="A prompt to look closer, not proof of cheating.")
+    return e
+
+
+LABELS = {"ingame": "In-game names", "steam": "Steam display names",
+          "custom_url": "Steam custom URL", "anonymous": "Anonymous-mode names"}
+
+
+def dates(first, last):
+    if first and last:
+        return f" (<t:{int(first)}:d> to <t:{int(last)}:d>)"
+    return f" (last <t:{int(last)}:d>)" if last else ""
+
+
+def history_embed(steam_id, seen):
+    names, (count, first, last, seconds) = store.history(steam_id)
+    name = describe(steam_id, store)[0]
+    e = discord.Embed(title="Player history",
+                      description=(f"**{esc(name)}**\n" if name else "")
+                      + links(steam_id, last_server(seen)))
+    for kind, label in LABELS.items():
+        lines = [f"{esc(n)}{dates(a, b)}" for k, n, a, b in names if k == kind]
+        if lines:
+            e.add_field(name=label, value="\n".join(lines[:8])[:1024], inline=False)
+    if seen and seen["count"]:
+        activity = (f"{seen['count']} session(s), {seen['hours']:.1f} h on your servers\n"
+                    f"First seen <t:{int(seen['first'])}:f>\nLast seen <t:{int(seen['last'])}:f>")
+        if seen["online"]:
+            activity = f"Online now on {esc(seen['online'])}\n{activity}"
+    elif count:
+        activity = (f"{count} session(s), {seconds / 3600:.1f} h seen by this bot\n"
+                    f"First seen <t:{int(first)}:f>\nLast seen <t:{int(last)}:f>")
+    else:
+        activity = "Never seen on your servers" if seen else "Warcon could not be read"
+    e.add_field(name="Activity", value=activity, inline=False)
     return e
 
 
@@ -60,35 +132,65 @@ class Bot(discord.Client):
         super().__init__(intents=discord.Intents.default(),
                          allowed_mentions=discord.AllowedMentions.none())
         self.tree = app_commands.CommandTree(self)
-        self.last_poll = None
+        self.live = {}          # who was on at the last look
+        self.todo = {}          # SteamID -> just joined? Players waiting to be checked
+        self.first_look = True
 
     async def setup_hook(self):
+        logging.info("Wardogs reputation bot version %s", VERSION)
         await self.tree.sync(guild=GUILD)
         self.watch.start()
+        self.alerts.start()
 
     @tasks.loop(seconds=POLL)
     async def watch(self):
+        """Records who is on, and queues joins and due rechecks."""
         try:
             online = await asyncio.to_thread(warcon.online)
-            now = time.monotonic()
-            if self.last_poll:
-                store.add_playtime(online, min(now - self.last_poll, 2 * POLL))
-            self.last_poll = now
-            await record(online, store, steam)
-            channel = self.get_channel(CHANNEL) or await self.fetch_channel(CHANNEL)
-            for steam_id, (name, *_) in online.items():
-                if store.get(f"alerted:{steam_id}")[0] or store.get(f"checked:{steam_id}")[0]:
-                    continue
-                result = await evaluate(steam_id, store, steam, warcon)
-                store.put(f"checked:{steam_id}", 1, 600)
-                if result[0] < THRESHOLD:
-                    await channel.send(embed=embed(steam_id, name, result))
-                    store.put(f"alerted:{steam_id}", 1, 86400)
+            joined = await record(online, store, steam)
+            if self.first_look:     # also check whoever was already on when the bot started
+                joined, self.first_look = set(online), False
+            self.live = online
+            for steam_id in online:
+                if steam_id in joined or not store.get(f"checked:{steam_id}")[0]:
+                    self.todo[steam_id] = steam_id in joined or self.todo.get(steam_id, False)
+        except LookupFailed as e:
+            logging.warning("Warcon did not answer (%s); trying again shortly", e)
         except Exception:
             logging.exception("poll failed; retrying next cycle")
 
+    @tasks.loop(seconds=1)
+    async def alerts(self):
+        """Checks queued players one at a time, so slow lookups never hold up the recording."""
+        while self.todo:
+            steam_id = next(iter(self.todo))
+            joined = self.todo.pop(steam_id)
+            try:
+                await self.check_player(steam_id, joined)
+            except Exception:
+                logging.exception("could not check or post player %s", steam_id)
+
+    async def check_player(self, steam_id, joined):
+        # marked first, so a player whose check fails is retried later rather than every poll
+        store.put(f"checked:{steam_id}", 1, RECHECK)
+        result = await evaluate(steam_id, store, steam, warcon)
+        why = flags(result.signals, result.value, THRESHOLD)
+        last = store.get(f"card:{steam_id}")[1]
+        if not should_card(last, why, joined, time.time(), REPEAT):
+            return
+        channel = self.get_channel(CHANNEL) or await self.fetch_channel(CHANNEL)
+        title = "Suspicious player joined" if joined else "Suspicious player on your server"
+        await channel.send(embed=player_embed(steam_id, self.live, result, why, title))
+        kinds = set(why) | set(last["kinds"] if last else ())
+        store.put(f"card:{steam_id}", {"at": time.time(), "kinds": sorted(kinds)}, DAY)
+        logging.info("posted a card for %s (%s)", steam_id, ", ".join(why))
+
     @watch.before_loop
     async def before_watch(self):
+        await self.wait_until_ready()
+
+    @alerts.before_loop
+    async def before_alerts(self):
         await self.wait_until_ready()
 
 
@@ -106,44 +208,34 @@ async def rep(i: discord.Interaction, steam_id: str):
         online = await asyncio.to_thread(warcon.online)
     except LookupFailed:
         online = {}
-    name = online.get(steam_id, ("(not online)",))[0]
+    await refresh_profiles([steam_id], store, steam)
     result = await evaluate(steam_id, store, steam, warcon)
-    await i.followup.send(embed=embed(steam_id, name, result), ephemeral=True)
-
-
-LABELS = {"ingame": "In-game names", "steam": "Steam display names",
-          "custom_url": "Steam custom URL", "anonymous": "Anonymous-mode names"}
-
-
-def history_embed(steam_id):
-    names, (count, first, last, seconds) = store.history(steam_id)
-    e = discord.Embed(
-        title="Player history",
-        description=f"[{steam_id}](https://steamcommunity.com/profiles/{steam_id})")
-    for kind, label in LABELS.items():
-        lines = [f"{discord.utils.escape_markdown(n)} (<t:{int(a)}:d> to <t:{int(b)}:d>)"
-                 for k, n, a, b in names if k == kind]
-        if lines:
-            e.add_field(name=label, value="\n".join(lines[:8])[:1024], inline=False)
-    if count:
-        e.add_field(name="Activity", inline=False,
-                    value=f"{count} session(s), {seconds / 3600:.1f} h\n"
-                          f"First seen <t:{int(first)}:f>\nLast seen <t:{int(last)}:f>")
-    return e
+    why = flags(result.signals, result.value, THRESHOLD)
+    await i.followup.send(embed=player_embed(steam_id, online, result, why), ephemeral=True)
 
 
 @bot.tree.command(guild=GUILD, description="Staff: player history by SteamID or name")
 async def history(i: discord.Interaction, player: str):
     if not is_staff(i):
         return await i.response.send_message("Staff only.", ephemeral=True)
-    found = store.find(player.strip())
-    if not found:
-        return await i.response.send_message("No history for that player yet.", ephemeral=True)
+    text = player.strip()
+    if not text:
+        return await i.response.send_message("Type a SteamID or part of a name.", ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    if valid_id(text):
+        found, failed = [text], False
+    else:
+        found, failed = await search(text, store, warcon)
     if len(found) > 1:
-        lines = [f"`{s}` {discord.utils.escape_markdown(store.history(s)[0][0][1])}" for s in found]
-        return await i.response.send_message(
+        lines = [f"`{s}` {esc(describe(s, store)[0] or 'name not recorded')}" for s in found]
+        return await i.followup.send(
             "Several matches, run again with a SteamID:\n" + "\n".join(lines), ephemeral=True)
-    await i.response.send_message(embed=history_embed(found[0]), ephemeral=True)
+    if not found:
+        note = " Warcon couldn't be searched, only the bot's own records." if failed else ""
+        return await i.followup.send(f"No player matches that.{note}", ephemeral=True)
+    seen = await lookup(found[0], store, warcon)
+    await refresh_profiles(found, store, steam)
+    await i.followup.send(embed=history_embed(found[0], seen), ephemeral=True)
 
 
 @bot.tree.command(guild=GUILD, description="Report a player to staff")
@@ -161,9 +253,15 @@ async def report(i: discord.Interaction, steam_id: str, reason: str):
 async def reports(i: discord.Interaction):
     if not is_staff(i):
         return await i.response.send_message("Staff only.", ephemeral=True)
-    lines = [f"**#{n}** `{t}` from <@{by}>: {discord.utils.escape_markdown(why[:120])}"
-             for n, t, by, why in store.pending()]
-    await i.response.send_message("\n".join(lines)[:2000] or "Nothing pending.", ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    lines = []
+    for number, target, by, why in store.pending():
+        if not describe(target, store)[0]:
+            await lookup(target, store, warcon)
+        name = describe(target, store)[0]
+        who = f"{esc(name)} `{target}`" if name else f"`{target}`"
+        lines.append(f"**#{number}** {who} from <@{by}>: {esc(why[:100])}")
+    await i.followup.send("\n".join(lines)[:2000] or "Nothing pending.", ephemeral=True)
 
 
 @bot.tree.command(guild=GUILD, description="Staff: confirm or reject a report")
