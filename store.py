@@ -1,4 +1,4 @@
-"""SQLite storage: reports, names, sessions, lookup cache."""
+"""SQLite storage: reports, notes, names, sessions, lookup cache."""
 import json
 import sqlite3
 import time
@@ -12,6 +12,9 @@ class Store:
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, target TEXT, reporter TEXT,
             reason TEXT, created REAL, status TEXT DEFAULT 'pending', reviewer TEXT);
+        CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, target TEXT, author TEXT,
+            text TEXT, created REAL);
+        CREATE INDEX IF NOT EXISTS notes_target ON notes(target);
         CREATE TABLE IF NOT EXISTS names(steam_id TEXT, kind TEXT, name TEXT,
             first_seen REAL, last_seen REAL, PRIMARY KEY(steam_id, kind, name));
         CREATE TABLE IF NOT EXISTS sessions(steam_id TEXT, server_id TEXT,
@@ -46,6 +49,16 @@ class Store:
         rows = self.db.execute("SELECT MAX(created) FROM reports WHERE target=? AND "
                                "status='confirmed' GROUP BY reporter", (target,)).fetchall()
         return tuple((time.time() - r[0]) / DAY for r in rows)
+
+    def add_note(self, target, author, text):
+        with self.db:
+            self.db.execute("INSERT INTO notes(target,author,text,created) VALUES(?,?,?,?)",
+                            (target, author, text, time.time()))
+
+    def notes(self, target):
+        """(author, text, created) for each staff note on a player, newest first."""
+        return self.db.execute("SELECT author,text,created FROM notes WHERE target=? "
+                               "ORDER BY id DESC", (target,)).fetchall()
 
     def get(self, key):
         row = self.db.execute("SELECT value FROM cache WHERE key=? AND expires>?",

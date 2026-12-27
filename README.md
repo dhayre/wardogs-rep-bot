@@ -19,7 +19,7 @@ python -m unittest
 python bot.py
 ```
 
-The bot logs `Wardogs reputation bot version 3` as it starts. To keep it running on a server, use a systemd service with `Restart=always`.
+The bot logs `Wardogs reputation bot version 4` as it starts. To keep it running on a server, use a systemd service with `Restart=always`.
 
 Use an `https` Warcon address, or one on a private network, so the API key is not sent in the clear.
 
@@ -45,7 +45,8 @@ While they stay on, they are checked again every 10 minutes, and you get a new c
 | `/report steam_id reason` | anyone | files a report (pending, no score effect) |
 | `/reports` | staff | lists pending reports |
 | `/review number confirm` | staff | confirms or rejects |
-| `/rep steam_id` | staff | shows the score and why, whether they are on or not |
+| `/rep steam_id` | staff | shows the score and why, plus staff notes, whether they are on or not |
+| `/note player text` | staff | adds a note (300 characters at most) to anyone who has joined your servers, by SteamID or part of a name |
 | `/history player` | staff | names and activity, searched by SteamID or part of a name |
 
 ## Names and history
@@ -58,6 +59,7 @@ Steam display names are not unique and can be changed; SteamID64 is the permanen
 
 Weights and card thresholds are at the top of `scoring.py`. Treat them as a starting point and compare against players you already know before acting on scores.
 
+- VAC and game bans lose weight on a log curve as they age: about 80% of full weight after six months, 67% after a year, 50% after two, 25% after five, and 10% from about seven and a half years on. Steam gives one date, the latest ban of either kind, so both kinds use it. Tune it with the `ban_` values.
 - Team kills cover the last 30 days (newest 200 per server). The rate uses playtime from Warcon over the same period, on servers with a kill feed. Warcon lists a player's 25 latest sessions, so for regulars the period is shorter. Vehicle explosions are skipped. Kills by teammates running into barbed wire still count.
 - Right after you set up a kill feed, team kill rates run low, since older play had no feed.
 - Friends are checked up to 500, cached for a week. Steam allows about 100,000 calls a day per key; Warcon uses some too if it shares the key.
