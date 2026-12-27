@@ -83,6 +83,16 @@ def describe(steam_id, store, online=None):
     return current, persona, [name for name in ingame if name != current]
 
 
+def fit(lines, limit=1024):
+    """Joins as many whole lines as fit in a Discord field, and says how many were left out."""
+    text = "\n".join(lines)
+    kept = len(lines)
+    while len(text) > limit:
+        kept -= 1
+        text = "\n".join([*lines[:kept], f"...and {len(lines) - kept} older"])
+    return text
+
+
 def should_card(last, why, joined, now, repeat=3600):
     """`why` is the flags found now, `last` the previous card ({"at", "kinds"}) or None.
     Post for anything new, and again for a rejoin once `repeat` seconds have passed."""

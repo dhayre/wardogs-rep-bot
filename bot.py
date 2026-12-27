@@ -10,12 +10,13 @@ import discord
 from discord import app_commands
 from discord.ext import tasks
 
-from core import describe, evaluate, lookup, record, refresh_profiles, search, should_card
+from core import describe, evaluate, fit, lookup, record, refresh_profiles, search, should_card
 from scoring import flags
 from sources import LookupFailed, Steam, Warcon
 from store import Store
 
-VERSION = "3"
+VERSION = "4"
+NOTE_LENGTH = 300
 
 env_file = Path(__file__).with_name(".env")
 if env_file.exists():
@@ -88,6 +89,9 @@ def player_embed(steam_id, online, result, why, title=None):
     if seen and seen["count"]:
         field("On your servers", f"{seen['count']} session(s), {seen['hours']:.1f} h, "
                                  f"first seen <t:{int(seen['first'])}:d>", True)
+    if not title:
+        field("Staff notes", fit([f"<t:{int(at)}:d> <@{author}>: {esc(text)}"
+                                  for author, text, at in store.notes(steam_id)]))
     field("Not checked", ", ".join(result.unknown))
     e.set_footer(text="A prompt to look closer, not proof of cheating.")
     return e
@@ -214,28 +218,60 @@ async def rep(i: discord.Interaction, steam_id: str):
     await i.followup.send(embed=player_embed(steam_id, online, result, why), ephemeral=True)
 
 
+async def resolve(i, player):
+    """The SteamID for a SteamID or part of a name. If it isn't one player, says so: None."""
+    text = player.strip()
+    if valid_id(text):
+        return text
+    found, failed = await search(text, store, warcon) if text else ([], False)
+    if len(found) == 1:
+        return found[0]
+    if found:
+        lines = [f"`{s}` {esc(describe(s, store)[0] or 'name not recorded')}" for s in found]
+        message = "Several matches, run again with a SteamID:\n" + "\n".join(lines)
+    elif not text:
+        message = "Type a SteamID or part of a name."
+    else:
+        note = " Warcon couldn't be searched, only the bot's own records." if failed else ""
+        message = f"No player matches that.{note}"
+    await i.followup.send(message, ephemeral=True)
+    return None
+
+
+@bot.tree.command(guild=GUILD, description="Staff: add a note to a player who has joined")
+@app_commands.describe(player="SteamID or part of a name", text="Shown to staff on /rep")
+async def note(i: discord.Interaction, player: str,
+               text: app_commands.Range[str, 1, NOTE_LENGTH]):
+    if not is_staff(i):
+        return await i.response.send_message("Staff only.", ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    steam_id = await resolve(i, player)
+    if not steam_id:
+        return
+    name = describe(steam_id, store)[0]
+    if not name:            # not in the bot's own records, so ask Warcon
+        seen = await lookup(steam_id, store, warcon)
+        name = describe(steam_id, store)[0]
+        if not name:
+            return await i.followup.send(
+                "Not saved: Warcon could not be read to check if that player has joined."
+                if seen is None else "Not saved: that player has never joined your servers.",
+                ephemeral=True)
+    store.add_note(steam_id, str(i.user.id), text)
+    await i.followup.send(f"Note saved on {esc(name)} `{steam_id}`.", ephemeral=True)
+
+
 @bot.tree.command(guild=GUILD, description="Staff: player history by SteamID or name")
 async def history(i: discord.Interaction, player: str):
     if not is_staff(i):
         return await i.response.send_message("Staff only.", ephemeral=True)
-    text = player.strip()
-    if not text:
-        return await i.response.send_message("Type a SteamID or part of a name.", ephemeral=True)
     await i.response.defer(ephemeral=True)
-    if valid_id(text):
-        found, failed = [text], False
-    else:
-        found, failed = await search(text, store, warcon)
-    if len(found) > 1:
-        lines = [f"`{s}` {esc(describe(s, store)[0] or 'name not recorded')}" for s in found]
-        return await i.followup.send(
-            "Several matches, run again with a SteamID:\n" + "\n".join(lines), ephemeral=True)
-    if not found:
-        note = " Warcon couldn't be searched, only the bot's own records." if failed else ""
-        return await i.followup.send(f"No player matches that.{note}", ephemeral=True)
-    seen = await lookup(found[0], store, warcon)
-    await refresh_profiles(found, store, steam)
-    await i.followup.send(embed=history_embed(found[0], seen), ephemeral=True)
+    steam_id = await resolve(i, player)
+    if not steam_id:
+        return
+    seen = await lookup(steam_id, store, warcon)
+    await refresh_profiles([steam_id], store, steam)
+    await i.followup.send(embed=history_embed(steam_id, seen), ephemeral=True)
 
 
 @bot.tree.command(guild=GUILD, description="Report a player to staff")

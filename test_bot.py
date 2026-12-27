@@ -8,8 +8,8 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from core import describe, evaluate, lookup, record, search, should_card
-from scoring import Signals, flags, score
+from core import describe, evaluate, fit, lookup, record, search, should_card
+from scoring import WEIGHTS, Signals, ban_weight, flags, score
 from sources import Steam, Warcon
 from store import Store
 
@@ -177,6 +177,30 @@ class Tests(unittest.TestCase):
         self.assertEqual(score(Signals(friends_checked=100, friends_banned=90))[0], 85)
         self.assertEqual(score(Signals(report_ages=(0,) * 20))[0], 60)
         self.assertEqual(score(Signals(report_ages=(200,)))[0], 100)
+
+    def test_bans_fade_logarithmically(self):
+        self.assertEqual(ban_weight(0), 1)
+        self.assertAlmostEqual(ban_weight(730), 0.5, places=1)
+        drops = [ban_weight(y * 365) - ban_weight((y + 1) * 365) for y in range(8)]
+        self.assertEqual(drops, sorted(drops, reverse=True))  # each year matters less
+        self.assertGreater(drops[-1], 0)
+        self.assertEqual(ban_weight(9000), WEIGHTS["ban_floor"])
+        old = {"NumberOfVACBans": 1, "NumberOfGameBans": 1, "DaysSinceLastBan": 9000}
+        self.assertEqual(score(Signals(bans=old))[0], 95)     # 10% of 30 and of 20
+
+    def test_notes(self):
+        self.store.add_note(BAD, "1", "first")
+        self.store.add_note(BAD, "2", "second")
+        self.store.add_note(GHOST, "1", "other")
+        self.assertEqual([n[:2] for n in self.store.notes(BAD)], [("2", "second"), ("1", "first")])
+        self.assertEqual(self.store.notes(PRIVATE), [])
+
+    def test_fit(self):
+        self.assertEqual(fit([]), "")
+        self.assertEqual(fit(["a", "b"]), "a\nb")
+        text = fit(["x" * 300] * 10)
+        self.assertLessEqual(len(text), 1024)
+        self.assertTrue(text.endswith("...and 7 older"))
 
     def test_flags(self):
         clean = Signals(bans={}, friends_checked=100, friends_banned=19, team_kills=2, hours=0.5)

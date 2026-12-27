@@ -1,11 +1,17 @@
 """Reputation score: 100 is clean, lower is riskier. Edit WEIGHTS to tune."""
+import math
 from dataclasses import dataclass
 
 WEIGHTS = {
-    "vac": 30, "game": 20, "old_ban_days": 730,
+    "vac": 30, "game": 20,
+    # a ban's weight falls on a log curve: quickly at first, then ever more slowly
+    "ban_fade_days": 3650,                  # age at which it reaches ban_floor
+    "ban_fade_scale": 240,                  # smaller = steeper early drop
+    "ban_floor": 0.1,                       # share of the weight that never goes away
     "friends_max": 15, "friends_min": 20,   # ignore lists smaller than this
     "tk_per_hour": 5, "tk_max": 20,
     "report": 10, "report_max": 40, "report_fade_days": 90,
+    "old_ban_days": 730,                    # bans older than this do not post a card
     # these post a card whatever the score (see flags below)
     "flag_friends_share": 0.2,              # this share of friends banned
     "flag_team_kills": 3,                   # at least this many team kills...
@@ -25,6 +31,13 @@ class Signals:
     watched: bool = False           # on the Warcon watchlist
 
 
+def ban_weight(days, w: dict = WEIGHTS):
+    """Share of a ban's full weight left after `days`: 1 when new, ban_floor when old."""
+    scale = w["ban_fade_scale"]
+    faded = math.log1p(max(0, days) / scale) / math.log1p(w["ban_fade_days"] / scale)
+    return max(w["ban_floor"], 1 - faded)
+
+
 def score(s: Signals, w: dict = WEIGHTS):
     """Returns (score, reasons, unknowns)."""
     total, reasons, unknown = 100.0, [], []
@@ -39,12 +52,13 @@ def score(s: Signals, w: dict = WEIGHTS):
         unknown.append("Steam bans")
     else:
         days = s.bans.get("DaysSinceLastBan", 0)
-        factor = 0.5 if days > w["old_ban_days"] else 1
+        factor = ban_weight(days, w)
         for field, key, label in (("NumberOfVACBans", "vac", "VAC"),
                                   ("NumberOfGameBans", "game", "game")):
             n = s.bans.get(field, 0)
             if n:
-                take(w[key] * factor, f"{n} {label} ban(s), latest ban {days} days ago")
+                take(w[key] * factor, f"{n} {label} ban(s), latest ban {days} days ago "
+                                      f"({factor:.0%} of full weight)")
 
     if s.friends_checked is None:
         unknown.append("friends list (private or unavailable)")
